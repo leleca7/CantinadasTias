@@ -38,7 +38,7 @@ def token_value(v):
 def valid_order_key(v):
  return isinstance(v,str) and bool(re.fullmatch(r'(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-f]{48})',v))
 def payment_allowed(order,status):
- return status not in ('preparacao','pronto','retirado') or bool(order.get('payment_confirmed'))
+ return status not in ('preparacao','pronto','retirado') or bool(order['payment_confirmed'])
 def rows(c,sql,args=()): return [dict(x) for x in c.execute(sql,args)]
 def settings(c): return json.loads(c.execute('SELECT data FROM config WHERE id=1').fetchone()[0])
 def active_promos(c):
