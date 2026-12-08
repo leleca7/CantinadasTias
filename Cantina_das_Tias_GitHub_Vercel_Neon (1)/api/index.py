@@ -71,6 +71,8 @@ class API(BaseHTTPRequestHandler):
  def do_GET(self):
   u=urlsplit(self.path); path=u.path; q=parse_qs(u.query)
   if path=='/api/index':path='/api/'+q.get('route',[''])[0]
+  if path.startswith('/assets/uploads/'):
+   q['file']=[path.rsplit('/',1)[-1]]; path='/api/image'
   try:
    if path=='/api/image':
     file=q.get('file',[''])[0]; iid=file.split('.')[0]
