@@ -1,0 +1,14 @@
+{
+  "framework": null,
+  "outputDirectory": "public",
+  "rewrites": [
+    {
+      "source": "/assets/uploads/:file",
+      "destination": "/api/index?route=image&file=:file"
+    },
+    {
+      "source": "/api/:route",
+      "destination": "/api/index?route=:route"
+    }
+  ]
+}

@@ -1,0 +1,189 @@
+"""Servidor de demonstração da Cantina das Tias. Python 3.10+, biblioteca padrão."""
+import os, json, secrets, hashlib, hmac, time, re, base64, mimetypes, datetime, threading
+import psycopg
+from pathlib import Path
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from urllib.parse import urlsplit, parse_qs, unquote
+ROOT=Path(__file__).resolve().parent.parent; PUBLIC=ROOT/'public'; LOCK=threading.RLock()
+PASS=os.environ.get('CANTINA_ADMIN_PASSWORD',''); DEMO=True
+STATUSES=['recebido','confirmado','preparacao','pronto','retirado']; CATS=['Salgados fritos','Salgados assados','Lanches','Bebidas']
+SEEDS=[('Coxinha','Salgados fritos',500,'food-coxinha.png'),('Pastel','Salgados fritos',600,'food-pastel.png'),('Empada','Salgados assados',550,'food-empada.png'),('Torta salgada quadrada','Salgados assados',700,'food-torta.png'),('Quiche','Salgados assados',650,'food-quiche.png'),('Enroladinho de salsicha','Salgados assados',500,'food-enroladinho.png'),('Pizza brotinho','Salgados assados',800,'food-pizza.png'),('Cachorro-quente','Lanches',800,'food-cachorro-quente.png'),('Hambúrguer','Lanches',1000,'food-hamburguer.png'),('Sanduíche natural','Lanches',900,'food-sanduiche-natural.png'),('Refrigerantes','Bebidas',400,'food-refrigerante.png')]
+DEFAULT={'accepting':True,'capacity':5,'slots':['10:00','10:30','11:00','11:30','12:00','14:00','14:30','15:00','15:30','16:00'],'payment':['Pix presencial','Dinheiro','Cartão presencial'],'whatsapp':'','pickup':'Apresente o número do pedido na cantina.','sound':False,'demo':True}
+class Record(dict):
+ def __getitem__(self,key):
+  return list(self.values())[key] if isinstance(key,int) else super().__getitem__(key)
+def record_factory(cursor):
+ names=[col.name for col in cursor.description] if cursor.description else []
+ return lambda values: Record(zip(names,values))
+class Connection:
+ def __enter__(self):
+  self.c=psycopg.connect(os.environ['DATABASE_URL'],prepare_threshold=None,connect_timeout=8,row_factory=record_factory,sslmode='require')
+  self.c.execute('SET LOCAL search_path TO cantina_app, pg_catalog')
+  return self
+ def __exit__(self,t,v,tb):
+  try:
+   if t:self.c.rollback()
+   else:self.c.commit()
+  finally:self.c.close()
+ def execute(self,sql,args=()):
+  if sql=='BEGIN IMMEDIATE':return self.c.execute('SELECT pg_advisory_xact_lock(9137062026)')
+  if sql.startswith('INSERT OR REPLACE INTO promotions'):sql='INSERT INTO promotions VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data'
+  if sql.startswith('INSERT OR REPLACE INTO schedule'):sql='INSERT INTO schedule VALUES(?,?) ON CONFLICT(day) DO UPDATE SET data=excluded.data'
+  return self.c.execute(sql.replace('?','%s'),args)
+ def commit(self):
+  self.c.commit(); self.c.execute('SET LOCAL search_path TO cantina_app, pg_catalog')
+def db():return Connection()
+def rows(c,sql,args=()): return [dict(x) for x in c.execute(sql,args)]
+def settings(c): return json.loads(c.execute('SELECT data FROM config WHERE id=1').fetchone()[0])
+def active_promos(c):
+ today=local_day()
+ return [dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM promotions') if (lambda p:p.get('active') and p.get('start','')<=today<=p.get('end',''))(json.loads(r['data']))]
+def effective_price(p,promos):
+ return min([p['price']]+[q['price'] for q in promos if q.get('product_id')==p['id']])
+def order_dict(r,admin=False):
+ d=dict(r); d['items']=json.loads(d['items']); d['history']=json.loads(d['history']); d.pop('idem',None); d.pop('token',None); return d
+def required(v,n,maxlen=120):
+ if not isinstance(v,str) or not v.strip() or len(v)>maxlen: raise ValueError('Informe '+n+' corretamente.')
+ return v.strip()
+def bounded(v,lo,hi):
+ if isinstance(v,bool) or not isinstance(v,int) or not lo<=v<=hi: raise ValueError('Valor numérico inválido.')
+ return v
+def clean_url(s):
+ if not isinstance(s,str): raise ValueError('URL inválida.')
+ if s and not s.startswith(('https://','/assets/')): raise ValueError('URL inválida.')
+ return s[:300]
+def local_day(): return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).date().isoformat()
+def now(): return datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-3))).isoformat()
+class API(BaseHTTPRequestHandler):
+ def log_message(self,*a): pass
+ def reply(self,data,status=200,headers=None):
+  b=json.dumps(data,ensure_ascii=False).encode(); self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Content-Length',str(len(b))); 
+  for k,v in (headers or {}).items(): self.send_header(k,v)
+  self.end_headers(); self.wfile.write(b)
+ def auth(self):
+  s=self.headers.get('Authorization','').removeprefix('Bearer ');
+  if not s or len(s)>150:return False
+  with db() as c:return bool(c.execute('SELECT 1 FROM sessions WHERE digest=? AND expires> ?',(hashlib.sha256(s.encode()).hexdigest(),int(time.time()))).fetchone())
+ def read(self):
+  n=int(self.headers.get('Content-Length',0));
+  if n>8_000_000: raise ValueError('Arquivo muito grande.')
+  return json.loads(self.rfile.read(n) or b'{}')
+ def do_GET(self):
+  u=urlsplit(self.path); path=u.path; q=parse_qs(u.query)
+  if path=='/api/index':path='/api/'+q.get('route',[''])[0]
+  try:
+   if path=='/api/image':
+    file=q.get('file',[''])[0]; iid=file.split('.')[0]
+    if not re.fullmatch(r'[0-9a-f]{32}',iid):return self.reply({'error':'Imagem não encontrada'},404)
+    with db() as c:r=c.execute('SELECT mime,content FROM uploads WHERE id=?',(iid,)).fetchone()
+    if not r:return self.reply({'error':'Imagem não encontrada'},404)
+    b=bytes(r['content']); self.send_response(200); self.send_header('Content-Type',r['mime']); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b); return
+   if not path.startswith('/api/'):
+    target=(PUBLIC/unquote(path.lstrip('/') or 'index.html')).resolve()
+    if not target.is_relative_to(PUBLIC) or not target.is_file(): return self.reply({'error':'Não encontrado'},404)
+    b=target.read_bytes(); self.send_response(200); self.send_header('Content-Type',mimetypes.guess_type(target)[0] or 'application/octet-stream'); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b); return
+   with db() as c:
+    if path=='/api/menu':
+     cfg=settings(c); products=rows(c,'SELECT * FROM products WHERE archived=0 ORDER BY category,name'); promos=active_promos(c); today=local_day(); slots=[s for s in cfg['slots'] if c.execute("SELECT count(*) FROM orders WHERE slot=? AND substr(created,1,10)=? AND status != 'cancelado'",(s,today)).fetchone()[0]<cfg['capacity']]; cfg['slots']=slots; products=[dict(p,price=effective_price(p,promos)) for p in products]; return self.reply({'products':products,'settings':cfg,'promotions':promos,'demo':True})
+    if path=='/api/order':
+     r=c.execute('SELECT * FROM orders WHERE token=?',(q.get('token',[''])[0],)).fetchone(); return self.reply(order_dict(r) if r else {'error':'Pedido não encontrado'},200 if r else 404)
+    if not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
+    if path=='/api/admin': return self.reply({'products':rows(c,'SELECT * FROM products ORDER BY category,name'),'orders':[order_dict(r,True) for r in rows(c,'SELECT * FROM orders ORDER BY number DESC')],'settings':settings(c),'images':rows(c,'SELECT * FROM images'),'promotions':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM promotions')],'arts':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM arts')],'schedule':{r['day']:json.loads(r['data']) for r in rows(c,'SELECT * FROM schedule')}})
+    return self.reply({'error':'Não encontrado'},404)
+  except Exception as e: return self.reply({'error':'Falha ao consultar dados.'},500)
+ def do_POST(self):
+  u=urlsplit(self.path); path=u.path
+  if path=='/api/index':path='/api/'+parse_qs(u.query).get('route',[''])[0]
+  try:
+   d=self.read()
+   if path=='/api/login':
+    if len(PASS)<12:return self.reply({'error':'Acesso administrativo não configurado.'},503)
+    if not hmac.compare_digest(str(d.get('password',''))[:256].encode(),PASS.encode()): time.sleep(.5); return self.reply({'error':'Senha incorreta.'},401)
+    t=secrets.token_urlsafe(32)
+    with db() as c:
+     c.execute('DELETE FROM sessions WHERE expires<=?',(int(time.time()),)); c.execute('INSERT INTO sessions VALUES(?,?)',(hashlib.sha256(t.encode()).hexdigest(),int(time.time())+28800))
+    return self.reply({'token':t})
+   if path=='/api/logout':
+    s=self.headers.get('Authorization','').removeprefix('Bearer ')
+    with db() as c:c.execute('DELETE FROM sessions WHERE digest=?',(hashlib.sha256(s.encode()).hexdigest(),))
+    return self.reply({'ok':True})
+   if path!='/api/order' and not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
+   with LOCK,db() as c:
+    c.execute('BEGIN IMMEDIATE')
+    if path=='/api/order':
+     idem=required(d.get('idem'),'identificador',100); previous=c.execute('SELECT * FROM orders WHERE idem=?',(idem,)).fetchone()
+     if previous: return self.reply({'order':order_dict(previous),'token':previous['token']})
+     cfg=settings(c)
+     if not cfg['accepting']: raise ValueError('Pedidos temporariamente suspensos.')
+     client=required(d.get('client'),'seu nome',80); slot=d.get('slot'); payment=d.get('payment')
+     if slot not in cfg['slots'] or payment not in cfg['payment']: raise ValueError('Selecione horário e pagamento disponíveis.')
+     today=local_day(); count=c.execute("SELECT count(*) FROM orders WHERE slot=? AND substr(created,1,10)=? AND status != 'cancelado'",(slot,today)).fetchone()[0]
+     if count>=cfg['capacity']: raise ValueError('Horário lotado. Escolha outro.')
+     lines=d.get('items');
+     if not isinstance(lines,list) or not lines or len(lines)>50: raise ValueError('Carrinho vazio ou inválido.')
+     quantities={}
+     for item in lines:
+      pid=required(item.get('id'),'produto',60); quantities[pid]=quantities.get(pid,0)+bounded(item.get('qty'),1,99)
+     items=[]; total=0; promos=active_promos(c)
+     for pid,qty in quantities.items():
+      if qty>99: raise ValueError('Quantidade excessiva.')
+      p=c.execute('SELECT * FROM products WHERE id=? AND archived=0',(pid,)).fetchone()
+      if not p or not p['available'] or p['stock'] is not None and p['stock']<qty: raise ValueError('Um produto não está disponível na quantidade escolhida.')
+      price=effective_price(p,promos); items.append({'id':pid,'name':p['name'],'qty':qty,'price':price}); total+=qty*price
+      if p['stock'] is not None: c.execute('UPDATE products SET stock=stock-? WHERE id=?',(qty,pid))
+     token=secrets.token_urlsafe(32); oid=secrets.token_hex(16); number=c.execute('SELECT COALESCE(max(number),100)+1 FROM orders').fetchone()[0]; created=now(); hist=json.dumps([{'status':'recebido','at':created}]); c.execute('INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(oid,number,token,client,json.dumps(items),total,slot,payment,str(d.get('note',''))[:250],'recebido',created,hist,'',idem)); c.commit(); r=c.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone(); return self.reply({'order':order_dict(r),'token':token},201)
+    if path=='/api/product':
+     pid=d.get('id') or secrets.token_hex(8); name=required(d.get('name'),'nome',90); cat=d.get('category'); price=bounded(d.get('price'),1,1000000)
+     if cat not in CATS: raise ValueError('Categoria inválida.')
+     stock=d.get('stock'); stock=None if stock is None else bounded(stock,0,100000)
+     image=clean_url(d.get('image','')); 
+     if image and not image.startswith('/assets/'): raise ValueError('Selecione uma imagem do banco.')
+     c.execute('INSERT INTO products(id,name,category,price,description,image,available,stock,archived,allergens,photo_type) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,category=excluded.category,price=excluded.price,description=excluded.description,image=excluded.image,available=excluded.available,stock=excluded.stock,archived=excluded.archived,allergens=excluded.allergens,photo_type=excluded.photo_type',(pid,name,cat,price,str(d.get('description',''))[:280],image,int(bool(d.get('available'))),stock,int(bool(d.get('archived'))),str(d.get('allergens',''))[:250],str(d.get('photo_type','ilustrativa'))[:30])); c.commit(); return self.reply({'ok':True,'id':pid})
+    if path=='/api/status':
+     r=c.execute('SELECT * FROM orders WHERE id=?',(d.get('id'),)).fetchone(); status=d.get('status');
+     if not r: raise ValueError('Pedido não encontrado.')
+     old=r['status']; reason=''
+     if status==old: return self.reply({'ok':True})
+     if old in ('retirado','cancelado'): raise ValueError('Pedido encerrado.')
+     if status=='cancelado':
+      reason=required(d.get('reason'),'motivo',200)
+      for item in json.loads(r['items']): c.execute('UPDATE products SET stock=stock+? WHERE id=? AND stock IS NOT NULL',(item['qty'],item['id']))
+     elif status!=STATUSES[STATUSES.index(old)+1]: raise ValueError('Transição inválida.')
+     hist=json.loads(r['history']); hist.append({'status':status,'at':now(),'reason':reason}); c.execute('UPDATE orders SET status=?,history=?,reason=? WHERE id=?',(status,json.dumps(hist),reason,r['id'])); c.commit(); return self.reply({'ok':True})
+    if path=='/api/settings':
+     cfg=settings(c); cfg['accepting']=bool(d.get('accepting')); cfg['capacity']=bounded(d.get('capacity'),1,100); slots=d.get('slots',[]); payment=d.get('payment',[])
+     if not slots or len(slots)>100 or any(not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',str(s)) for s in slots): raise ValueError('Horários inválidos.')
+     if not payment or len(payment)>8: raise ValueError('Informe formas de pagamento.')
+     cfg['slots']=sorted(set(slots)); cfg['payment']=[required(x,'pagamento',40) for x in payment]; cfg['whatsapp']=clean_url(d.get('whatsapp','')); cfg['pickup']=required(d.get('pickup'),'orientação',200); cfg['sound']=bool(d.get('sound')); c.execute('UPDATE config SET data=? WHERE id=1',(json.dumps(cfg),)); c.commit(); return self.reply({'ok':True})
+    if path=='/api/upload':
+     name=required(d.get('name'),'nome',100); mime=d.get('mime'); ext={'image/png':'png','image/jpeg':'jpg','image/webp':'webp'}.get(mime)
+     if not ext: raise ValueError('Utilize PNG, JPEG ou WEBP.')
+     raw=base64.b64decode(d.get('data',''),validate=True)
+     if not 16<len(raw)<=2_500_000: raise ValueError('Imagem inválida ou acima de 2,5 MB.')
+     valid=(ext=='png' and raw.startswith(b'\x89PNG\r\n\x1a\n') or ext=='jpg' and raw.startswith(b'\xff\xd8\xff') or ext=='webp' and raw[:4]==b'RIFF' and raw[8:12]==b'WEBP')
+     if not valid: raise ValueError('Formato de imagem inválido.')
+     iid=secrets.token_hex(16); url='/assets/uploads/'+iid+'.'+ext; c.execute('INSERT INTO uploads VALUES(?,?,?)',(iid,mime,raw)); c.execute('INSERT INTO images VALUES(?,?,?,?,?)',(iid,name,str(d.get('category','Produto'))[:60],url,'real' if d.get('kind')=='real' else 'conceitual')); c.commit(); return self.reply({'ok':True,'url':url,'id':iid})
+    if path=='/api/promotion':
+     pid=d.get('id') or secrets.token_hex(8); promo={'product_id':str(d.get('product_id','')),'name':required(d.get('name'),'nome',90),'product':required(d.get('product'),'produto',90),'price':bounded(d.get('price'),1,1000000),'start':str(d.get('start','')),'end':str(d.get('end','')),'conditions':str(d.get('conditions',''))[:180],'image':clean_url(d.get('image','')),'active':bool(d.get('active'))}
+     if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',promo['start']) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',promo['end']) or promo['end']<promo['start']: raise ValueError('Período inválido.')
+     product=c.execute('SELECT * FROM products WHERE id=? AND archived=0',(promo['product_id'],)).fetchone()
+     if not product: raise ValueError('Selecione um produto cadastrado.')
+     if promo['price']>product['price']: raise ValueError('Preço promocional não pode superar o preço cadastrado.')
+     promo['product']=product['name']
+     c.execute('INSERT OR REPLACE INTO promotions VALUES(?,?)',(pid,json.dumps(promo))); c.commit(); return self.reply({'ok':True,'id':pid})
+    if path=='/api/schedule':
+     day=required(d.get('day'),'data',10); datetime.date.fromisoformat(day); ids=d.get('ids',[])
+     if not isinstance(ids,list) or len(ids)>200: raise ValueError('Seleção inválida.')
+     c.execute('INSERT OR REPLACE INTO schedule VALUES(?,?)',(day,json.dumps(ids)))
+     if day==local_day():
+      c.execute('UPDATE products SET available=0 WHERE archived=0')
+      for pid in ids: c.execute('UPDATE products SET available=1 WHERE id=? AND archived=0',(pid,))
+     c.commit(); return self.reply({'ok':True})
+    if path=='/api/art':
+     aid=secrets.token_hex(8); d['created']=now(); c.execute('INSERT INTO arts VALUES(?,?)',(aid,json.dumps(d))); c.commit(); return self.reply({'ok':True,'id':aid})
+    return self.reply({'error':'Não encontrado'},404)
+  except (ValueError,KeyError,TypeError,AttributeError,IndexError) as e: return self.reply({'error':str(e) or 'Dados inválidos.'},400)
+  except Exception as e: print(type(e).__name__); return self.reply({'error':'Erro interno. Verifique o servidor.'},500)
+
+class handler(API):
+ pass

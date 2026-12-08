@@ -1,0 +1,18 @@
+CANTINA DAS TIAS — demonstracao academica | Vercel + Neon
+
+O projeto cantina-das-tias ja foi criado na equipe blinkojobs da Vercel. O banco CantinadasTias no Neon ja tem o esquema cantina_app e os 11 produtos de teste. As variaveis DATABASE_URL e CANTINA_ADMIN_PASSWORD foram cadastradas como sensiveis na Vercel. Nao e preciso copiar chaves para o codigo.
+
+PUBLICAR NO WINDOWS
+1. Extraia a pasta completa. Instale Node.js LTS, se necessario.
+2. Execute PUBLICAR_WINDOWS.bat e autentique-se na mesma conta Vercel quando solicitado. O script vincula ao projeto existente e envia todos os arquivos.
+3. Confira o status READY e a URL fornecida pelo CLI ou pelo painel Vercel.
+4. Abra o site em dois dispositivos e teste cardapio, pedido, painel, status, upload e exportacao.
+
+O arquivo NEON_SETUP.sql documenta o esquema ja criado; nao e necessario executa-lo novamente. O codigo foi adaptado para Postgres e funcoes serverless, mas ainda nao passou por teste integrado em producao. A senha de demonstracao e a mesma do prototipo local. Troque-a antes de qualquer uso comercial. Use apenas dados ficticios na demonstracao. Precos, estoque e horarios sao exemplos, nao confirmados. Nao utilizar como sistema comercial antes de revisar seguranca, privacidade, limites de uso, controle de acesso e dados reais.
+
+Os ativos originais e os tres modulos foram mantidos. Baloo 2 e Nunito Sans sao carregadas via Google Fonts; nao ha arquivos de fonte distribuidos.
+
+PUBLICACAO COM GITHUB (opcional)
+Instale Git para Windows, GitHub CLI e Node.js LTS. Execute PUBLICAR_GITHUB_VERCEL.bat.
+O script autentica a conta leleca7, cria um repositorio privado exclusivo, envia o codigo e tenta conectar ao projeto existente na Vercel. Nao sobrescreve repositorios existentes. Autorize os acessos quando solicitado. O banco Neon e as variaveis da Vercel ja foram configurados; nao inclua segredos em arquivos.
+O script foi preparado, mas nao executado neste ambiente. Confira o status da publicacao e teste a integracao.
