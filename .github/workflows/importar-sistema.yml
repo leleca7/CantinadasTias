@@ -1,0 +1,50 @@
+name: Importar sistema original da cantina
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cantina_das_Tias_GitHub_Vercel_Neon.zip
+permissions:
+  contents: write
+concurrency:
+  group: cantina-import
+  cancel-in-progress: false
+jobs:
+  importar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d41cb071a6014e2
+      - name: Validar e extrair somente o código original
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import hashlib, zipfile
+          archive = Path('Cantina_das_Tias_GitHub_Vercel_Neon.zip')
+          assert hashlib.sha256(archive.read_bytes()).hexdigest() == '1c3e9efa8f5ce603848dadcfdf9570d144de12ed99990c9fcae2db23d21b34ce', 'O ZIP não corresponde ao pacote original.'
+          allowed_root = {'.gitignore','vercel.json','requirements.txt','NEON_SETUP.sql','LEIA-ME.txt'}
+          with zipfile.ZipFile(archive) as z:
+              assert len(z.infolist()) == 98
+              for info in z.infolist():
+                  p = PurePosixPath(info.filename)
+                  assert not p.is_absolute() and '..' not in p.parts
+                  if info.is_dir():
+                      continue
+                  if p.as_posix() in allowed_root or p.parts[0] in {'public','api'}:
+                      target = Path(*p.parts)
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      target.write_bytes(z.read(info))
+          for path in ['public/index.html','public/app.js','public/style.css','public/assets/logo.svg','api/index.py']:
+              assert Path(path).is_file(), f'Arquivo ausente: {path}'
+          print('Sistema original importado.')
+          PY
+      - name: Versionar os arquivos
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .gitignore vercel.json requirements.txt NEON_SETUP.sql LEIA-ME.txt api public
+          if ! git diff --cached --quiet; then
+            git commit -m "Importar sistema original Cantina das Tias"
+            git push origin HEAD:main
+          fi
