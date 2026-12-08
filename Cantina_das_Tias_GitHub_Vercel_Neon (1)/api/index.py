@@ -33,6 +33,12 @@ class Connection:
  def commit(self):
   self.c.commit(); self.c.execute('SET LOCAL search_path TO cantina_app, pg_catalog')
 def db():return Connection()
+def token_value(v):
+ return v if isinstance(v,str) and re.fullmatch(r'[A-Za-z0-9_-]{43}',v) else ''
+def valid_order_key(v):
+ return isinstance(v,str) and bool(re.fullmatch(r'(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-f]{48})',v))
+def payment_allowed(order,status):
+ return status not in ('preparacao','pronto','retirado') or bool(order.get('payment_confirmed'))
 def rows(c,sql,args=()): return [dict(x) for x in c.execute(sql,args)]
 def settings(c): return json.loads(c.execute('SELECT data FROM config WHERE id=1').fetchone()[0])
 def active_promos(c):
@@ -61,13 +67,16 @@ class API(BaseHTTPRequestHandler):
   for k,v in (headers or {}).items(): self.send_header(k,v)
   self.end_headers(); self.wfile.write(b)
  def auth(self):
-  s=self.headers.get('Authorization','').removeprefix('Bearer ');
-  if not s or len(s)>150:return False
+  header=self.headers.get('Authorization',''); s=token_value(header[7:]) if header.startswith('Bearer ') else ''
+  if not s:return False
   with db() as c:return bool(c.execute('SELECT 1 FROM sessions WHERE digest=? AND expires> ?',(hashlib.sha256(s.encode()).hexdigest(),int(time.time()))).fetchone())
  def read(self):
   n=int(self.headers.get('Content-Length',0));
-  if n>8_000_000: raise ValueError('Arquivo muito grande.')
-  return json.loads(self.rfile.read(n) or b'{}')
+  if n<0 or n>8_000_000: raise ValueError('Arquivo muito grande.')
+  if self.headers.get('Content-Type','').split(';')[0].strip().lower()!='application/json': raise ValueError('Utilize JSON.')
+  d=json.loads(self.rfile.read(n) or b'{}')
+  if not isinstance(d,dict): raise ValueError('Dados inválidos.')
+  return d
  def do_GET(self):
   u=urlsplit(self.path); path=u.path; q=parse_qs(u.query)
   if path=='/api/index':path='/api/'+q.get('route',[''])[0]
@@ -84,11 +93,11 @@ class API(BaseHTTPRequestHandler):
     b=target.read_bytes(); self.send_response(200); self.send_header('Content-Type',mimetypes.guess_type(target)[0] or 'application/octet-stream'); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b); return
    with db() as c:
     if path=='/api/menu':
-     cfg=settings(c); products=rows(c,'SELECT * FROM products WHERE archived=0 ORDER BY category,name'); promos=active_promos(c); today=local_day(); slots=[s for s in cfg['slots'] if c.execute("SELECT count(*) FROM orders WHERE slot=? AND substr(created,1,10)=? AND status != 'cancelado'",(s,today)).fetchone()[0]<cfg['capacity']]; cfg['slots']=slots; products=[dict(p,price=effective_price(p,promos)) for p in products]; return self.reply({'products':products,'settings':cfg,'promotions':promos,'demo':True})
+     cfg=settings(c); products=rows(c,'SELECT * FROM products WHERE archived=0 ORDER BY category,name'); promos=active_promos(c); today=local_day(); slots=[s for s in cfg['slots'] if c.execute("SELECT count(*) FROM orders WHERE slot=? AND substr(created,1,10)=? AND status != 'cancelado'",(s,today)).fetchone()[0]<cfg['capacity']]; cfg={k:cfg[k] for k in ('accepting','capacity','payment','whatsapp','pickup','demo') if k in cfg}; cfg['slots']=slots; products=[dict(p,price=effective_price(p,promos)) for p in products]; return self.reply({'products':products,'settings':cfg,'promotions':promos,'demo':True})
     if path=='/api/order':
-     r=c.execute('SELECT * FROM orders WHERE token=?',(q.get('token',[''])[0],)).fetchone(); return self.reply(order_dict(r) if r else {'error':'Pedido não encontrado'},200 if r else 404)
+     return self.reply({'error':'Consulte o pedido pelo portal atualizado.'},405)
     if not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
-    if path=='/api/admin': return self.reply({'products':rows(c,'SELECT * FROM products ORDER BY category,name'),'orders':[order_dict(r,True) for r in rows(c,'SELECT * FROM orders ORDER BY number DESC')],'settings':settings(c),'images':rows(c,'SELECT * FROM images'),'promotions':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM promotions')],'arts':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM arts')],'schedule':{r['day']:json.loads(r['data']) for r in rows(c,'SELECT * FROM schedule')}})
+    if path=='/api/admin': return self.reply({'products':rows(c,'SELECT * FROM products ORDER BY category,name'),'orders':[order_dict(r,True) for r in rows(c,'SELECT * FROM orders ORDER BY number DESC')],'settings':settings(c),'images':rows(c,'SELECT * FROM images'),'promotions':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM promotions')],'arts':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM arts')],'schedule':{r['day']:json.loads(r['data']) for r in rows(c,'SELECT * FROM schedule')},'reviews':rows(c,'SELECT id,source,rating,comment,created,is_test FROM reviews ORDER BY created DESC LIMIT 500')})
     return self.reply({'error':'Não encontrado'},404)
   except Exception as e: return self.reply({'error':'Falha ao consultar dados.'},500)
  def do_POST(self):
@@ -97,21 +106,44 @@ class API(BaseHTTPRequestHandler):
   try:
    d=self.read()
    if path=='/api/login':
-    if len(PASS)<12:return self.reply({'error':'Acesso administrativo não configurado.'},503)
-    if not hmac.compare_digest(str(d.get('password',''))[:256].encode(),PASS.encode()): time.sleep(.5); return self.reply({'error':'Senha incorreta.'},401)
+    if len(PASS)<16:return self.reply({'error':'Acesso administrativo não configurado.'},503)
     t=secrets.token_urlsafe(32)
     with db() as c:
-     c.execute('DELETE FROM sessions WHERE expires<=?',(int(time.time()),)); c.execute('INSERT INTO sessions VALUES(?,?)',(hashlib.sha256(t.encode()).hexdigest(),int(time.time())+28800))
+     c.execute('BEGIN IMMEDIATE'); ts=int(time.time()); c.execute('DELETE FROM login_attempts WHERE attempted_at<=?',(ts-300,))
+     if c.execute('SELECT count(*) FROM login_attempts').fetchone()[0]>=20: return self.reply({'error':'Muitas tentativas. Tente novamente em alguns minutos.'},429)
+     if not hmac.compare_digest(str(d.get('password',''))[:256].encode(),PASS.encode()):
+      c.execute('INSERT INTO login_attempts VALUES(?,?)',(secrets.token_hex(16),ts)); c.commit(); return self.reply({'error':'Senha incorreta.'},401)
+     c.execute('DELETE FROM sessions WHERE expires<=?',(ts,)); c.execute('INSERT INTO sessions VALUES(?,?)',(hashlib.sha256(t.encode()).hexdigest(),ts+14400))
     return self.reply({'token':t})
    if path=='/api/logout':
     s=self.headers.get('Authorization','').removeprefix('Bearer ')
     with db() as c:c.execute('DELETE FROM sessions WHERE digest=?',(hashlib.sha256(s.encode()).hexdigest(),))
     return self.reply({'ok':True})
-   if path!='/api/order' and not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
+   if path not in ('/api/order','/api/track','/api/review') and not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
    with LOCK,db() as c:
     c.execute('BEGIN IMMEDIATE')
+    if path=='/api/track':
+     t=token_value(d.get('token')); r=c.execute('SELECT * FROM orders WHERE token=?',(t,)).fetchone() if t else None
+     return self.reply(order_dict(r) if r else {'error':'Pedido não encontrado'},200 if r else 404)
+    if path=='/api/review':
+     rating=bounded(d.get('rating'),1,5); comment=d.get('comment','')
+     if not isinstance(comment,str) or len(comment)>500: raise ValueError('Comentário inválido.')
+     t=d.get('token'); oid=None; source='espontanea'
+     if t:
+      t=token_value(t); r=c.execute("SELECT id FROM orders WHERE token=? AND status='retirado'",(t,)).fetchone() if t else None
+      if not r: return self.reply({'error':'Avaliação disponível após a retirada.'},400)
+      oid=r['id']; source='pos-pedido'
+      if c.execute('SELECT 1 FROM reviews WHERE order_id=?',(oid,)).fetchone(): return self.reply({'error':'Pedido já avaliado.'},409)
+     c.execute('INSERT INTO reviews(id,order_id,source,rating,comment,created,is_test) VALUES(?,?,?,?,?,?,?)',(secrets.token_hex(16),oid,source,rating,comment.strip(),now(),True)); c.commit(); return self.reply({'ok':True},201)
+    if path=='/api/payment-confirm':
+     r=c.execute('SELECT * FROM orders WHERE id=?',(d.get('id'),)).fetchone()
+     if not r or r['status'] in ('cancelado','retirado'): raise ValueError('Pedido encerrado ou inexistente.')
+     if r['payment_confirmed']: return self.reply({'ok':True})
+     hist=json.loads(r['history']); hist.append({'event':'pagamento_confirmado_manualmente','at':now(),'test':True}); c.execute('UPDATE orders SET payment_confirmed=TRUE,history=? WHERE id=?',(json.dumps(hist),r['id'])); c.commit(); return self.reply({'ok':True})
     if path=='/api/order':
-     idem=required(d.get('idem'),'identificador',100); previous=c.execute('SELECT * FROM orders WHERE idem=?',(idem,)).fetchone()
+     idem=required(d.get('idem'),'identificador',100);
+     if not valid_order_key(idem): raise ValueError('Identificador inválido.')
+     previous=c.execute('SELECT * FROM orders WHERE idem=?',(idem,)).fetchone()
      if previous: return self.reply({'order':order_dict(previous),'token':previous['token']})
      cfg=settings(c)
      if not cfg['accepting']: raise ValueError('Pedidos temporariamente suspensos.')
@@ -131,9 +163,11 @@ class API(BaseHTTPRequestHandler):
       if not p or not p['available'] or p['stock'] is not None and p['stock']<qty: raise ValueError('Um produto não está disponível na quantidade escolhida.')
       price=effective_price(p,promos); items.append({'id':pid,'name':p['name'],'qty':qty,'price':price}); total+=qty*price
       if p['stock'] is not None: c.execute('UPDATE products SET stock=stock-? WHERE id=?',(qty,pid))
-     token=secrets.token_urlsafe(32); oid=secrets.token_hex(16); number=c.execute('SELECT COALESCE(max(number),100)+1 FROM orders').fetchone()[0]; created=now(); hist=json.dumps([{'status':'recebido','at':created}]); c.execute('INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(oid,number,token,client,json.dumps(items),total,slot,payment,str(d.get('note',''))[:250],'recebido',created,hist,'',idem)); c.commit(); r=c.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone(); return self.reply({'order':order_dict(r),'token':token},201)
+     token=secrets.token_urlsafe(32); oid=secrets.token_hex(16); number=c.execute('SELECT COALESCE(max(number),100)+1 FROM orders').fetchone()[0]; created=now(); hist=json.dumps([{'status':'recebido','at':created}]); c.execute('INSERT INTO orders(id,number,token,client,items,total,slot,payment,note,status,created,history,reason,idem) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(oid,number,token,client,json.dumps(items),total,slot,payment,str(d.get('note',''))[:250],'recebido',created,hist,'',idem)); c.commit(); r=c.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone(); return self.reply({'order':order_dict(r),'token':token},201)
     if path=='/api/product':
-     pid=d.get('id') or secrets.token_hex(8); name=required(d.get('name'),'nome',90); cat=d.get('category'); price=bounded(d.get('price'),1,1000000)
+     pid=d.get('id') or secrets.token_hex(8);
+     if not isinstance(pid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,60}',pid): raise ValueError('Identificador de produto inválido.')
+     name=required(d.get('name'),'nome',90); cat=d.get('category'); price=bounded(d.get('price'),1,1000000)
      if cat not in CATS: raise ValueError('Categoria inválida.')
      stock=d.get('stock'); stock=None if stock is None else bounded(stock,0,100000)
      image=clean_url(d.get('image','')); 
@@ -149,6 +183,7 @@ class API(BaseHTTPRequestHandler):
       reason=required(d.get('reason'),'motivo',200)
       for item in json.loads(r['items']): c.execute('UPDATE products SET stock=stock+? WHERE id=? AND stock IS NOT NULL',(item['qty'],item['id']))
      elif status!=STATUSES[STATUSES.index(old)+1]: raise ValueError('Transição inválida.')
+     elif not payment_allowed(r,status): raise ValueError('Confirme o pagamento antes da preparação.')
      hist=json.loads(r['history']); hist.append({'status':status,'at':now(),'reason':reason}); c.execute('UPDATE orders SET status=?,history=?,reason=? WHERE id=?',(status,json.dumps(hist),reason,r['id'])); c.commit(); return self.reply({'ok':True})
     if path=='/api/settings':
      cfg=settings(c); cfg['accepting']=bool(d.get('accepting')); cfg['capacity']=bounded(d.get('capacity'),1,100); slots=d.get('slots',[]); payment=d.get('payment',[])
@@ -182,7 +217,8 @@ class API(BaseHTTPRequestHandler):
     if path=='/api/art':
      aid=secrets.token_hex(8); d['created']=now(); c.execute('INSERT INTO arts VALUES(?,?)',(aid,json.dumps(d))); c.commit(); return self.reply({'ok':True,'id':aid})
     return self.reply({'error':'Não encontrado'},404)
-  except (ValueError,KeyError,TypeError,AttributeError,IndexError) as e: return self.reply({'error':str(e) or 'Dados inválidos.'},400)
+  except ValueError as e: return self.reply({'error':str(e) or 'Dados inválidos.'},400)
+  except (KeyError,TypeError,AttributeError,IndexError): return self.reply({'error':'Dados inválidos.'},400)
   except Exception as e: print(type(e).__name__); return self.reply({'error':'Erro interno. Verifique o servidor.'},500)
 
 class handler(API):
