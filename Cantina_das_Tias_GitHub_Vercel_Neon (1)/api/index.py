@@ -1,11 +1,19 @@
 """Servidor de demonstração da Cantina das Tias. Python 3.10+, biblioteca padrão."""
 import os, json, secrets, hashlib, hmac, time, re, base64, mimetypes, datetime, threading
 import psycopg
+from argon2 import PasswordHasher
+from argon2.exceptions import VerificationError, InvalidHashError
+from http.cookies import SimpleCookie
+from urllib.request import Request, urlopen
+from urllib.parse import urlsplit as parse_url
+PH=PasswordHasher(time_cost=3,memory_cost=65536,parallelism=2)
 from pathlib import Path
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlsplit, parse_qs, unquote
 ROOT=Path(__file__).resolve().parent.parent; PUBLIC=ROOT/'public'; LOCK=threading.RLock()
-PASS=os.environ.get('CANTINA_ADMIN_PASSWORD',''); DEMO=True
+DEMO=True
+COOKIE='cantina_session'
+SESSION_TTL=14400
 STATUSES=['recebido','confirmado','preparacao','pronto','retirado']; CATS=['Salgados fritos','Salgados assados','Lanches','Bebidas']
 SEEDS=[('Coxinha','Salgados fritos',500,'food-coxinha.png'),('Pastel','Salgados fritos',600,'food-pastel.png'),('Empada','Salgados assados',550,'food-empada.png'),('Torta salgada quadrada','Salgados assados',700,'food-torta.png'),('Quiche','Salgados assados',650,'food-quiche.png'),('Enroladinho de salsicha','Salgados assados',500,'food-enroladinho.png'),('Pizza brotinho','Salgados assados',800,'food-pizza.png'),('Cachorro-quente','Lanches',800,'food-cachorro-quente.png'),('Hambúrguer','Lanches',1000,'food-hamburguer.png'),('Sanduíche natural','Lanches',900,'food-sanduiche-natural.png'),('Refrigerantes','Bebidas',400,'food-refrigerante.png')]
 DEFAULT={'accepting':True,'capacity':5,'slots':['10:00','10:30','11:00','11:30','12:00','14:00','14:30','15:00','15:30','16:00'],'payment':['Pix presencial','Dinheiro','Cartão presencial'],'whatsapp':'','pickup':'Apresente o número do pedido na cantina.','sound':False,'demo':True}
@@ -39,6 +47,34 @@ def valid_order_key(v):
  return isinstance(v,str) and bool(re.fullmatch(r'(?:[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-f]{48})',v))
 def payment_allowed(order,status):
  return status not in ('preparacao','pronto','retirado') or bool(order['payment_confirmed'])
+def digest(v): return hashlib.sha256(v.encode()).hexdigest()
+def email_value(v):
+ if not isinstance(v,str): raise ValueError('Informe um e-mail válido.')
+ v=v.strip().lower()
+ if len(v)>254 or not re.fullmatch(r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,63}",v): raise ValueError('Informe um e-mail válido.')
+ return v
+def password_value(v):
+ if not isinstance(v,str) or not 12<=len(v)<=128 or len(v.encode())>512: raise ValueError('Use uma senha com 12 a 128 caracteres.')
+ return v
+def account_public(r): return {'id':r['id'],'name':r['name'],'role':r['role']}
+def new_session(c,uid):
+ t=secrets.token_urlsafe(32); ts=int(time.time()); c.execute('DELETE FROM account_sessions WHERE expires<=?',(ts,)); c.execute('INSERT INTO account_sessions(digest,account_id,expires) VALUES(?,?,?)',(digest(t),uid,ts+SESSION_TTL)); return t
+def cookie_header(t='',expire=False):
+ return COOKIE+'='+t+'; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age='+('0' if expire else str(SESSION_TTL))
+def rate(c,scope,key,limit,window=900):
+ ts=int(time.time()); secret=c.execute('SELECT secret FROM security_config WHERE id=1').fetchone()[0]; k=hmac.new(secret.encode(),key.encode(),hashlib.sha256).hexdigest()
+ c.execute('DELETE FROM abuse_events WHERE attempted_at<?',(ts-86400,))
+ n=c.execute('SELECT count(*) FROM abuse_events WHERE scope=? AND subject=? AND attempted_at>?',(scope,k,ts-window)).fetchone()[0]
+ if n>=limit:return False
+ c.execute('INSERT INTO abuse_events(id,scope,subject,attempted_at) VALUES(?,?,?,?)',(secrets.token_hex(16),scope,k,ts));return True
+def recovery_ready():
+ origin=os.environ.get('CANTINA_PUBLIC_ORIGIN',''); u=parse_url(origin)
+ return bool(os.environ.get('RESEND_API_KEY') and os.environ.get('CANTINA_EMAIL_FROM') and u.scheme=='https' and u.netloc and not u.path.rstrip('/') and not u.query and not u.fragment)
+def send_recovery(email,token):
+ origin=os.environ['CANTINA_PUBLIC_ORIGIN'].rstrip('/')
+ link=origin+'/#reset/'+token
+ req=Request('https://api.resend.com/emails',data=json.dumps({'from':os.environ['CANTINA_EMAIL_FROM'],'to':[email],'subject':'Recuperação de acesso — Cantina das Tias','text':'Use este link em até 30 minutos. Se não solicitou, ignore esta mensagem. '+link}).encode(),headers={'Authorization':'Bearer '+os.environ['RESEND_API_KEY'],'Content-Type':'application/json','User-Agent':'Cantina/1.0'},method='POST')
+ with urlopen(req,timeout=8) as response: response.read(4096)
 def rows(c,sql,args=()): return [dict(x) for x in c.execute(sql,args)]
 def settings(c): return json.loads(c.execute('SELECT data FROM config WHERE id=1').fetchone()[0])
 def active_promos(c):
@@ -47,7 +83,7 @@ def active_promos(c):
 def effective_price(p,promos):
  return min([p['price']]+[q['price'] for q in promos if q.get('product_id')==p['id']])
 def order_dict(r,admin=False):
- d=dict(r); d['items']=json.loads(d['items']); d['history']=json.loads(d['history']); d.pop('idem',None); d.pop('token',None); return d
+ d=dict(r); d['items']=json.loads(d['items']); d['history']=json.loads(d['history']); d.pop('idem',None); d.pop('token',None); d.pop('account_id',None); return d
 def required(v,n,maxlen=120):
  if not isinstance(v,str) or not v.strip() or len(v)>maxlen: raise ValueError('Informe '+n+' corretamente.')
  return v.strip()
@@ -66,10 +102,24 @@ class API(BaseHTTPRequestHandler):
   b=json.dumps(data,ensure_ascii=False).encode(); self.send_response(status); self.send_header('Content-Type','application/json; charset=utf-8'); self.send_header('Cache-Control','no-store'); self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Content-Length',str(len(b))); 
   for k,v in (headers or {}).items(): self.send_header(k,v)
   self.end_headers(); self.wfile.write(b)
+ def session_token(self):
+  try:
+   cookies=SimpleCookie(); cookies.load(self.headers.get('Cookie','')); return token_value(cookies[COOKIE].value) if COOKIE in cookies else ''
+  except Exception:return ''
+ def account(self,c):
+  t=self.session_token()
+  if not t:return None
+  return c.execute('SELECT a.id,a.name,a.role FROM accounts a JOIN account_sessions s ON s.account_id=a.id WHERE s.digest=? AND s.expires>? AND a.active=TRUE',(digest(t),int(time.time()))).fetchone()
  def auth(self):
-  header=self.headers.get('Authorization',''); s=token_value(header[7:]) if header.startswith('Bearer ') else ''
-  if not s:return False
-  with db() as c:return bool(c.execute('SELECT 1 FROM sessions WHERE digest=? AND expires> ?',(hashlib.sha256(s.encode()).hexdigest(),int(time.time()))).fetchone())
+  with db() as c:
+   a=self.account(c);return bool(a and a['role']=='staff')
+ def subject(self):
+  return (self.headers.get('x-vercel-forwarded-for','').split(',')[0].strip() if os.environ.get('VERCEL') else '') or self.client_address[0]
+ def same_origin(self):
+  origin=self.headers.get('Origin')
+  if not origin:return self.headers.get('Sec-Fetch-Site','') not in ('cross-site',)
+  u=parse_url(origin); host=self.headers.get('Host','').lower()
+  return u.scheme in ('http','https') and u.netloc.lower()==host and not u.path and not u.query and not u.fragment
  def read(self):
   n=int(self.headers.get('Content-Length',0));
   if n<0 or n>8_000_000: raise ValueError('Arquivo muito grande.')
@@ -88,7 +138,7 @@ class API(BaseHTTPRequestHandler):
     if not re.fullmatch(r'[0-9a-f]{32}',iid):return self.reply({'error':'Imagem não encontrada'},404)
     with db() as c:r=c.execute('SELECT mime,content FROM uploads WHERE id=?',(iid,)).fetchone()
     if not r:return self.reply({'error':'Imagem não encontrada'},404)
-    b=bytes(r['content']); self.send_response(200); self.send_header('Content-Type',r['mime']); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b); return
+    b=bytes(r['content']); self.send_response(200); self.send_header('Cache-Control','public, max-age=86400, immutable'); self.send_header('Content-Type',r['mime']); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b); return
    if not path.startswith('/api/'):
     target=(PUBLIC/unquote('index.html' if path in ('/avaliacao','/equipe') else path.lstrip('/') or 'index.html')).resolve()
     if not target.is_relative_to(PUBLIC) or not target.is_file(): return self.reply({'error':'Não encontrado'},404)
@@ -96,6 +146,12 @@ class API(BaseHTTPRequestHandler):
    with db() as c:
     if path=='/api/menu':
      cfg=settings(c); products=rows(c,'SELECT * FROM products WHERE archived=0 ORDER BY category,name'); promos=active_promos(c); today=local_day(); slots=[s for s in cfg['slots'] if c.execute("SELECT count(*) FROM orders WHERE slot=? AND substr(created,1,10)=? AND status != 'cancelado'",(s,today)).fetchone()[0]<cfg['capacity']]; cfg={k:cfg[k] for k in ('accepting','capacity','payment','whatsapp','pickup','demo') if k in cfg}; cfg['slots']=slots; products=[dict(p,price=effective_price(p,promos)) for p in products]; return self.reply({'products':products,'settings':cfg,'promotions':promos,'demo':True})
+    if path=='/api/me':
+     a=self.account(c);return self.reply({'account':account_public(a) if a else None,'recovery_available':recovery_ready()})
+    if path=='/api/my-orders':
+     a=self.account(c)
+     if not a or a['role']!='student':return self.reply({'error':'Entre na sua conta.'},401)
+     return self.reply({'orders':[order_dict(r) for r in rows(c,'SELECT * FROM orders WHERE account_id=? ORDER BY number DESC LIMIT 100',(a['id'],))]})
     if path=='/api/order':
      return self.reply({'error':'Consulte o pedido pelo portal atualizado.'},405)
     if not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
@@ -106,28 +162,63 @@ class API(BaseHTTPRequestHandler):
   u=urlsplit(self.path); path=u.path
   if path=='/api/index':path='/api/'+parse_qs(u.query).get('route',[''])[0]
   try:
+   if not self.same_origin():return self.reply({'error':'Origem não autorizada.'},403)
    d=self.read()
-   if path=='/api/login':
-    if len(PASS)<16:return self.reply({'error':'Acesso administrativo não configurado.'},503)
-    t=secrets.token_urlsafe(32)
+   if path in ('/api/login','/api/logout'):return self.reply({'error':'Utilize a nova página de acesso individual.'},410)
+   if path=='/api/account-logout':
+    t=self.session_token()
     with db() as c:
-     c.execute('BEGIN IMMEDIATE'); ts=int(time.time()); c.execute('DELETE FROM login_attempts WHERE attempted_at<=?',(ts-300,))
-     if c.execute('SELECT count(*) FROM login_attempts').fetchone()[0]>=20: return self.reply({'error':'Muitas tentativas. Tente novamente em alguns minutos.'},429)
-     if not hmac.compare_digest(str(d.get('password',''))[:256].encode(),PASS.encode()):
-      c.execute('INSERT INTO login_attempts VALUES(?,?)',(secrets.token_hex(16),ts)); c.commit(); return self.reply({'error':'Senha incorreta.'},401)
-     c.execute('DELETE FROM sessions WHERE expires<=?',(ts,)); c.execute('INSERT INTO sessions VALUES(?,?)',(hashlib.sha256(t.encode()).hexdigest(),ts+14400))
-    return self.reply({'token':t})
-   if path=='/api/logout':
-    s=self.headers.get('Authorization','').removeprefix('Bearer ')
-    with db() as c:c.execute('DELETE FROM sessions WHERE digest=?',(hashlib.sha256(s.encode()).hexdigest(),))
-    return self.reply({'ok':True})
+     if t:c.execute('DELETE FROM account_sessions WHERE digest=?',(digest(t),))
+    return self.reply({'ok':True},headers={'Set-Cookie':cookie_header(expire=True)})
+   if path in ('/api/account-register','/api/account-login','/api/account-recover','/api/account-reset'):
+    with db() as c:
+     c.execute('BEGIN IMMEDIATE')
+     if not rate(c,path,self.subject(),40,900) or not rate(c,path+'-global','all',400,900):return self.reply({'error':'Muitas tentativas. Tente mais tarde.'},429)
+     if path=='/api/account-reset':
+      if not recovery_ready():return self.reply({'error':'Recuperação de acesso ainda não configurada.'},503)
+      t=token_value(d.get('token')); new_password=password_value(d.get('password'))
+      row=c.execute('SELECT account_id FROM account_resets WHERE digest=? AND expires>? AND used=FALSE',(digest(t),int(time.time()))).fetchone() if t else None
+      if not row:return self.reply({'error':'Link inválido ou expirado.'},400)
+      uid=row['account_id'];c.execute('UPDATE accounts SET password_hash=? WHERE id=? AND active=TRUE',(PH.hash(new_password),uid));c.execute('UPDATE account_resets SET used=TRUE WHERE account_id=?',(uid,));c.execute('DELETE FROM account_sessions WHERE account_id=?',(uid,));return self.reply({'ok':True},headers={'Set-Cookie':cookie_header(expire=True)})
+     email=email_value(d.get('email'))
+     if not rate(c,path+'-email',email,8,900):return self.reply({'error':'Muitas tentativas. Tente mais tarde.'},429)
+     a=c.execute('SELECT * FROM accounts WHERE email=?',(email,)).fetchone()
+     if path=='/api/account-register':
+      name=required(d.get('name'),'seu nome',80);pw=password_value(d.get('password'))
+      if a:return self.reply({'error':'Não foi possível criar a conta. Tente entrar ou recuperar o acesso.'},409)
+      uid=secrets.token_hex(16);c.execute('INSERT INTO accounts(id,email,name,password_hash,role,active,created) VALUES(?,?,?,?,?,?,?)',(uid,email,name,PH.hash(pw),'student',True,now()));t=new_session(c,uid)
+      return self.reply({'account':{'id':uid,'name':name,'role':'student'}},201,{'Set-Cookie':cookie_header(t)})
+     if path=='/api/account-login':
+      pw=d.get('password','')
+      if not isinstance(pw,str) or len(pw)>128:return self.reply({'error':'Credenciais inválidas.'},401)
+      ok=False
+      try:
+       if a:ok=PH.verify(a['password_hash'],pw)
+       else:PH.hash(pw)
+      except (VerificationError,InvalidHashError):pass
+      if not a or not a['active'] or not ok:return self.reply({'error':'Credenciais inválidas.'},401)
+      expected='staff' if d.get('area')=='staff' else 'student'
+      if a['role']!=expected:return self.reply({'error':'Credenciais inválidas para esta área.'},401)
+      if PH.check_needs_rehash(a['password_hash']):c.execute('UPDATE accounts SET password_hash=? WHERE id=?',(PH.hash(pw),a['id']))
+      old=self.session_token()
+      if old:c.execute('DELETE FROM account_sessions WHERE digest=?',(digest(old),))
+      t=new_session(c,a['id']);return self.reply({'account':account_public(a)},headers={'Set-Cookie':cookie_header(t)})
+     if not recovery_ready():return self.reply({'error':'Recuperação de acesso ainda não configurada.'},503)
+     if a and a['active']:
+      t=secrets.token_urlsafe(32);c.execute('UPDATE account_resets SET used=TRUE WHERE account_id=?',(a['id'],));c.execute('INSERT INTO account_resets(digest,account_id,expires,used) VALUES(?,?,?,FALSE)',(digest(t),a['id'],int(time.time())+1800));c.commit()
+      try:send_recovery(email,t)
+      except Exception:print('Recovery delivery unavailable')
+     return self.reply({'ok':True,'message':'Se o endereço estiver cadastrado, você receberá as instruções.'})
    if path not in ('/api/order','/api/track','/api/review') and not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
    with LOCK,db() as c:
     c.execute('BEGIN IMMEDIATE')
     if path=='/api/track':
-     t=token_value(d.get('token')); r=c.execute('SELECT * FROM orders WHERE token=?',(t,)).fetchone() if t else None
+     a=self.account(c)
+     if not a or a['role']!='student':return self.reply({'error':'Entre na sua conta.'},401)
+     r=c.execute('SELECT * FROM orders WHERE id=? AND account_id=?',(d.get('id'),a['id'])).fetchone()
      return self.reply(order_dict(r) if r else {'error':'Pedido não encontrado'},200 if r else 404)
     if path=='/api/review':
+     if not rate(c,'review',self.subject(),30,600) or not rate(c,'review-global','all',300,600):return self.reply({'error':'Muitas avaliações. Tente mais tarde.'},429)
      rating=bounded(d.get('rating'),1,5); comment=d.get('comment','')
      scores=[]
      for key in ('quality','prices','speed','hygiene'):
@@ -136,9 +227,11 @@ class API(BaseHTTPRequestHandler):
      intent=d.get('return_intent')
      if intent not in ('sim','talvez','nao'): raise ValueError('Informe se voltaria a comprar.')
      if not isinstance(comment,str) or len(comment)>500: raise ValueError('Comentário inválido.')
-     t=d.get('token'); oid=None; source='espontanea'
-     if t:
-      t=token_value(t); r=c.execute("SELECT id FROM orders WHERE token=? AND status='retirado'",(t,)).fetchone() if t else None
+     oid=None; source='espontanea'
+     if d.get('order_id'):
+      a=self.account(c)
+      if not a or a['role']!='student':return self.reply({'error':'Entre na sua conta.'},401)
+      r=c.execute("SELECT id FROM orders WHERE id=? AND account_id=? AND status='retirado'",(d['order_id'],a['id'])).fetchone()
       if not r: return self.reply({'error':'Avaliação disponível após a retirada.'},400)
       oid=r['id']; source='pos-pedido'
       if c.execute('SELECT 1 FROM reviews WHERE order_id=?',(oid,)).fetchone(): return self.reply({'error':'Pedido já avaliado.'},409)
@@ -149,13 +242,18 @@ class API(BaseHTTPRequestHandler):
      if r['payment_confirmed']: return self.reply({'ok':True})
      hist=json.loads(r['history']); hist.append({'event':'pagamento_confirmado_manualmente','at':now(),'test':True}); c.execute('UPDATE orders SET payment_confirmed=TRUE,history=? WHERE id=?',(json.dumps(hist),r['id'])); c.commit(); return self.reply({'ok':True})
     if path=='/api/order':
+     a=self.account(c)
+     if not a or a['role']!='student':return self.reply({'error':'Entre na sua conta para pedir.'},401)
+     if not rate(c,'order',a['id'],30,600):return self.reply({'error':'Muitos pedidos. Tente mais tarde.'},429)
      idem=required(d.get('idem'),'identificador',100);
      if not valid_order_key(idem): raise ValueError('Identificador inválido.')
      previous=c.execute('SELECT * FROM orders WHERE idem=?',(idem,)).fetchone()
-     if previous: return self.reply({'order':order_dict(previous),'token':previous['token']})
+     if previous:
+      if previous['account_id']!=a['id']:return self.reply({'error':'Identificador de envio indisponível.'},409)
+      return self.reply({'order':order_dict(previous)})
      cfg=settings(c)
      if not cfg['accepting']: raise ValueError('Pedidos temporariamente suspensos.')
-     client=required(d.get('client'),'seu nome',80); slot=d.get('slot'); payment=d.get('payment')
+     client=a['name']; slot=d.get('slot'); payment=d.get('payment')
      if slot not in cfg['slots'] or payment not in cfg['payment']: raise ValueError('Selecione horário e pagamento disponíveis.')
      today=local_day(); count=c.execute("SELECT count(*) FROM orders WHERE slot=? AND substr(created,1,10)=? AND status != 'cancelado'",(slot,today)).fetchone()[0]
      if count>=cfg['capacity']: raise ValueError('Horário lotado. Escolha outro.')
@@ -171,7 +269,7 @@ class API(BaseHTTPRequestHandler):
       if not p or not p['available'] or p['stock'] is not None and p['stock']<qty: raise ValueError('Um produto não está disponível na quantidade escolhida.')
       price=effective_price(p,promos); items.append({'id':pid,'name':p['name'],'qty':qty,'price':price}); total+=qty*price
       if p['stock'] is not None: c.execute('UPDATE products SET stock=stock-? WHERE id=?',(qty,pid))
-     token=secrets.token_urlsafe(32); oid=secrets.token_hex(16); number=c.execute('SELECT COALESCE(max(number),100)+1 FROM orders').fetchone()[0]; created=now(); hist=json.dumps([{'status':'recebido','at':created}]); c.execute('INSERT INTO orders(id,number,token,client,items,total,slot,payment,note,status,created,history,reason,idem) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(oid,number,token,client,json.dumps(items),total,slot,payment,str(d.get('note',''))[:250],'recebido',created,hist,'',idem)); c.commit(); r=c.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone(); return self.reply({'order':order_dict(r),'token':token},201)
+     token=secrets.token_urlsafe(32); oid=secrets.token_hex(16); number=c.execute('SELECT COALESCE(max(number),100)+1 FROM orders').fetchone()[0]; created=now(); hist=json.dumps([{'status':'recebido','at':created}]); c.execute('INSERT INTO orders(id,number,token,client,items,total,slot,payment,note,status,created,history,reason,idem,account_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(oid,number,token,client,json.dumps(items),total,slot,payment,str(d.get('note',''))[:250],'recebido',created,hist,'',idem,a['id'])); c.commit(); r=c.execute('SELECT * FROM orders WHERE id=?',(oid,)).fetchone(); return self.reply({'order':order_dict(r)},201)
     if path=='/api/product':
      pid=d.get('id') or secrets.token_hex(8);
      if not isinstance(pid,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,60}',pid): raise ValueError('Identificador de produto inválido.')
@@ -205,6 +303,13 @@ class API(BaseHTTPRequestHandler):
      if not 16<len(raw)<=2_500_000: raise ValueError('Imagem inválida ou acima de 2,5 MB.')
      valid=(ext=='png' and raw.startswith(b'\x89PNG\r\n\x1a\n') or ext=='jpg' and raw.startswith(b'\xff\xd8\xff') or ext=='webp' and raw[:4]==b'RIFF' and raw[8:12]==b'WEBP')
      if not valid: raise ValueError('Formato de imagem inválido.')
+     from PIL import Image, UnidentifiedImageError
+     import io
+     try:
+      with Image.open(io.BytesIO(raw)) as im:
+       if im.width*im.height>20_000_000 or im.format!={'png':'PNG','jpg':'JPEG','webp':'WEBP'}[ext]:raise ValueError('Dimensões ou formato inválidos.')
+       im.verify()
+     except (UnidentifiedImageError,OSError,Image.DecompressionBombError):raise ValueError('Imagem inválida.')
      iid=secrets.token_hex(16); url='/assets/uploads/'+iid+'.'+ext; c.execute('INSERT INTO uploads VALUES(?,?,?)',(iid,mime,raw)); c.execute('INSERT INTO images VALUES(?,?,?,?,?)',(iid,name,str(d.get('category','Produto'))[:60],url,'real' if d.get('kind')=='real' else 'conceitual')); c.commit(); return self.reply({'ok':True,'url':url,'id':iid})
     if path=='/api/promotion':
      pid=d.get('id') or secrets.token_hex(8); promo={'product_id':str(d.get('product_id','')),'name':required(d.get('name'),'nome',90),'product':required(d.get('product'),'produto',90),'price':bounded(d.get('price'),1,1000000),'start':str(d.get('start','')),'end':str(d.get('end','')),'conditions':str(d.get('conditions',''))[:180],'image':clean_url(d.get('image','')),'active':bool(d.get('active'))}
