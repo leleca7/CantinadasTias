@@ -76,7 +76,15 @@ def review_summary(c,where,args):
 def csv_cell(v):
  s='' if v is None else str(v)
  return "'"+s if re.match(r'^\s*[=+@-]|^[\t\r\n]',s) else s
-def account_public(r): return {'id':r['id'],'name':r['name'],'role':r['role']}
+def account_public(r): return {'id':r['id'],'name':r['name'],'role':r['role'],'can_manage_staff':bool(r['can_manage_staff'])}
+def minute(v):
+ if not isinstance(v,str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d',v):raise ValueError('Informe um horário válido no formato HH:MM.')
+ h,m=map(int,v.split(':'));return h*60+m
+def time_label(m): return f'{m//60:02d}:{m%60:02d}'
+def pickup_windows(cfg):
+ starts=sorted(set(minute(x) for x in cfg['slots']));return [(time_label(n),time_label(min(n+29,1439,starts[i+1]-1 if i+1<len(starts) else 1439))) for i,n in enumerate(starts)]
+def pickup_count(c,start,end,day):
+ return c.execute("SELECT count(*) FROM orders WHERE slot>=? AND slot<=? AND substr(created,1,10)=? AND status != 'cancelado'",(start,end,day)).fetchone()[0]
 def new_session(c,uid):
  t=secrets.token_urlsafe(32); ts=int(time.time()); c.execute('DELETE FROM account_sessions WHERE expires<=?',(ts,)); c.execute('INSERT INTO account_sessions(digest,account_id,expires) VALUES(?,?,?)',(digest(t),uid,ts+SESSION_TTL)); return t
 def cookie_header(t='',expire=False):
@@ -129,7 +137,7 @@ class API(BaseHTTPRequestHandler):
  def account(self,c):
   t=self.session_token()
   if not t:return None
-  return c.execute('SELECT a.id,a.name,a.role FROM accounts a JOIN account_sessions s ON s.account_id=a.id WHERE s.digest=? AND s.expires>? AND a.active=TRUE',(digest(t),int(time.time()))).fetchone()
+  return c.execute('SELECT a.id,a.name,a.role,a.can_manage_staff FROM accounts a JOIN account_sessions s ON s.account_id=a.id WHERE s.digest=? AND s.expires>? AND a.active=TRUE',(digest(t),int(time.time()))).fetchone()
  def auth(self):
   with db() as c:
    a=self.account(c);return bool(a and a['role']=='staff')
@@ -165,16 +173,20 @@ class API(BaseHTTPRequestHandler):
     b=target.read_bytes(); self.send_response(200); self.send_header('Content-Type',mimetypes.guess_type(target)[0] or 'application/octet-stream'); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b); return
    with db() as c:
     if path=='/api/menu':
-     cfg=settings(c); products=rows(c,'SELECT * FROM products WHERE archived=0 ORDER BY category,name'); promos=active_promos(c); today=local_day(); slots=[s for s in cfg['slots'] if c.execute("SELECT count(*) FROM orders WHERE slot=? AND substr(created,1,10)=? AND status != 'cancelado'",(s,today)).fetchone()[0]<cfg['capacity']]; cfg={k:cfg[k] for k in ('accepting','capacity','payment','whatsapp','pickup','demo') if k in cfg}; cfg['slots']=slots; products=[dict(p,price=effective_price(p,promos)) for p in products]; return self.reply({'products':products,'settings':cfg,'promotions':promos,'demo':True})
+     cfg=settings(c); products=rows(c,'SELECT * FROM products WHERE archived=0 ORDER BY category,name'); promos=active_promos(c); today=local_day(); windows=[(a,b) for a,b in pickup_windows(cfg) if pickup_count(c,a,b,today)<cfg['capacity']]; cfg={k:cfg[k] for k in ('accepting','capacity','payment','whatsapp','pickup','demo') if k in cfg}; cfg['slots']=[a for a,b in windows]; cfg['pickup_windows']=[{'start':a,'end':b} for a,b in windows]; products=[dict(p,price=effective_price(p,promos)) for p in products]; return self.reply({'products':products,'settings':cfg,'promotions':promos,'demo':True})
     if path=='/api/me':
      a=self.account(c);return self.reply({'account':account_public(a) if a else None,'recovery_available':recovery_ready()})
     if path=='/api/my-orders':
      a=self.account(c)
      if not a or a['role']!='student':return self.reply({'error':'Entre na sua conta.'},401)
-     return self.reply({'orders':[order_dict(r) for r in rows(c,'SELECT * FROM orders WHERE account_id=? ORDER BY number DESC LIMIT 100',(a['id'],))]})
+     return self.reply({'orders':[dict(order_dict(r),reviewed=bool(r['reviewed'])) for r in rows(c,'SELECT o.*, EXISTS(SELECT 1 FROM reviews r WHERE r.order_id=o.id) AS reviewed FROM orders o WHERE o.account_id=? ORDER BY o.number DESC LIMIT 100',(a['id'],))]})
     if path=='/api/order':
      return self.reply({'error':'Consulte o pedido pelo portal atualizado.'},405)
     if not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
+    if path=='/api/team-accounts':
+     a=self.account(c)
+     if not a or not a['can_manage_staff']:return self.reply({'error':'Somente a responsável pela gestão de acessos.'},403)
+     return self.reply({'accounts':rows(c,"SELECT id,name,email,active,can_manage_staff,created FROM accounts WHERE role='staff' ORDER BY name,email")})
     if path in ('/api/reviews','/api/reviews-csv'):
      where,args=review_range(q); cols='id,source,rating,quality,prices,speed,hygiene,return_intent,comment,created,is_test'
      if path=='/api/reviews':
@@ -225,7 +237,7 @@ class API(BaseHTTPRequestHandler):
       old=self.session_token()
       if old:c.execute('DELETE FROM account_sessions WHERE digest=?',(digest(old),))
       uid=secrets.token_hex(16);c.execute('INSERT INTO accounts(id,email,name,password_hash,role,active,created) VALUES(?,?,?,?,?,?,?)',(uid,email,name,PH.hash(pw),'student',True,now()));t=new_session(c,uid)
-      return self.reply({'account':{'id':uid,'name':name,'role':'student'}},201,{'Set-Cookie':cookie_header(t)})
+      return self.reply({'account':{'id':uid,'name':name,'role':'student','can_manage_staff':False}},201,{'Set-Cookie':cookie_header(t)})
      if path=='/api/account-login':
       pw=d.get('password','')
       if not isinstance(pw,str) or len(pw)>128:return self.reply({'error':'Credenciais inválidas.'},401)
@@ -250,6 +262,20 @@ class API(BaseHTTPRequestHandler):
    if path not in ('/api/order','/api/track','/api/review') and not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
    with LOCK,db() as c:
     c.execute('BEGIN IMMEDIATE')
+    if path in ('/api/team-create','/api/team-update'):
+     a=self.account(c)
+     if not a or a['role']!='staff' or not a['can_manage_staff']:return self.reply({'error':'Somente a responsável pela gestão de acessos.'},403)
+     if path=='/api/team-create':
+      email=email_value(d.get('email'));name=required(d.get('name'),'nome',80);pw=password_value(d.get('password'))
+      if c.execute('SELECT 1 FROM accounts WHERE email=?',(email,)).fetchone():return self.reply({'error':'Este e-mail já está cadastrado. Use outro endereço.'},409)
+      uid=secrets.token_hex(16);c.execute('INSERT INTO accounts(id,email,name,password_hash,role,active,created,can_manage_staff) VALUES(?,?,?,?,?,?,?,?)',(uid,email,name,PH.hash(pw),'staff',True,now(),False));return self.reply({'ok':True},201)
+     target=c.execute("SELECT id,can_manage_staff FROM accounts WHERE id=? AND role='staff'",(d.get('id'),)).fetchone()
+     if not target or target['can_manage_staff']:return self.reply({'error':'Não é possível alterar uma conta gestora por aqui.'},403)
+     action=d.get('action')
+     if action=='reset':c.execute('UPDATE accounts SET password_hash=? WHERE id=?',(PH.hash(password_value(d.get('password'))),target['id']))
+     elif action in ('disable','enable'):c.execute('UPDATE accounts SET active=? WHERE id=?',(action=='enable',target['id']))
+     else:raise ValueError('Ação inválida.')
+     c.execute('DELETE FROM account_sessions WHERE account_id=?',(target['id'],));c.execute('UPDATE account_resets SET used=TRUE WHERE account_id=?',(target['id'],));return self.reply({'ok':True})
     if path=='/api/track':
      a=self.account(c)
      if not a or a['role']!='student':return self.reply({'error':'Entre na sua conta.'},401)
@@ -291,8 +317,9 @@ class API(BaseHTTPRequestHandler):
      cfg=settings(c)
      if not cfg['accepting']: raise ValueError('Pedidos temporariamente suspensos.')
      client=a['name']; slot=d.get('slot'); payment=d.get('payment')
-     if slot not in cfg['slots'] or payment not in cfg['payment']: raise ValueError('Selecione horário e pagamento disponíveis.')
-     today=local_day(); count=c.execute("SELECT count(*) FROM orders WHERE slot=? AND substr(created,1,10)=? AND status != 'cancelado'",(slot,today)).fetchone()[0]
+     minute(slot); window=next(((a,b) for a,b in pickup_windows(cfg) if a<=slot<=b),None)
+     if not window or payment not in cfg['payment']: raise ValueError('Escolha um horário dentro do atendimento e uma forma de pagamento disponível.')
+     today=local_day(); count=pickup_count(c,*window,today)
      if count>=cfg['capacity']: raise ValueError('Horário lotado. Escolha outro.')
      lines=d.get('items');
      if not isinstance(lines,list) or not lines or len(lines)>50: raise ValueError('Carrinho vazio ou inválido.')
