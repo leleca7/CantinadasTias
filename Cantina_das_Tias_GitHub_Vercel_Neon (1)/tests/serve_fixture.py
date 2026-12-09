@@ -13,7 +13,7 @@ db.executescript(adapt((ROOT/'NEON_SETUP.sql').read_text()))
 for p in sorted((ROOT/'migrations').glob('*.sql')):db.executescript(adapt(p.read_text()))
 pw=os.environ['QA_PASSWORD']
 if len(pw)<16:raise RuntimeError('Use senha aleatória de teste.')
-db.execute('INSERT INTO accounts VALUES(?,?,?,?,?,?,?)',('staff-qa','staff@example.invalid','Equipe QA',app.PH.hash(pw),'staff',True,app.now()));db.commit()
+db.execute('INSERT INTO accounts(id,email,name,password_hash,role,active,created,can_manage_staff) VALUES(?,?,?,?,?,?,?,?)',('staff-qa','staff@example.invalid','Equipe QA',app.PH.hash(pw),'staff',True,app.now(),True));db.commit()
 class Adapter:
  def execute(self,sql,args=()):
   if sql=='BEGIN IMMEDIATE':return db.execute('SELECT 1')
