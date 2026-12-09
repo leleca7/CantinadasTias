@@ -17,6 +17,7 @@ def adapt(text):
  return '\n'.join(x.replace('cantina_app.','') for x in text.splitlines() if not x.startswith(('CREATE SCHEMA','REVOKE','SET LOCAL','BEGIN;','COMMIT;')) and not x.startswith('--'))
 db.executescript(adapt(schema))
 db.executescript(adapt((ROOT/'migrations/012_validation.sql').read_text()).replace('ADD COLUMN IF NOT EXISTS','ADD COLUMN').replace('char_length(','length('))
+db.executescript(adapt((ROOT/'migrations/013_review_fields.sql').read_text()).replace('ADD COLUMN IF NOT EXISTS','ADD COLUMN'))
 db.commit()
 class Adapter:
  def execute(self,sql,args=()):
@@ -37,6 +38,7 @@ def request(path,data=None,token=None):
  c.request('GET' if data is None else 'POST','/api/'+path,None if data is None else json.dumps(data),h)
  r=c.getresponse(); b=r.read(); status=r.status;headers=dict(r.getheaders());c.close()
  return status,json.loads(b),headers
+def review(rating=5,**extra): return dict(quality=5,prices=4,speed=3,hygiene=None,return_intent='sim',rating=rating,**extra)
 def ck(name,cond):
  assert cond,name
  print('PASS',name)
@@ -55,16 +57,19 @@ try:
  ck('token de consulta inválido',request('track',{'token':'x'*43})[0]==404)
  ck('consulta por POST e sem cache',request('track',{'token':track})[1]['id']==oid and request('track',{'token':track})[2]['Cache-Control']=='no-store')
  ck('consulta por GET desativada',request('order')[0]==405)
- ck('avaliação pré-retirada impedida',request('review',{'rating':5,'token':track})[0]==400)
+ ck('avaliação pré-retirada impedida',request('review',review(token=track))[0]==400)
  ck('confirmação de pedido',request('status',{'id':oid,'status':'confirmado'},token)[0]==200)
  ck('preparação sem pagamento bloqueada',request('status',{'id':oid,'status':'preparacao'},token)[0]==400)
  ck('pagamento simulado',request('payment-confirm',{'id':oid},token)[0]==200 and request('track',{'token':track})[1]['payment_confirmed'])
  for status in ('preparacao','pronto','retirado'):
   ck('transição '+status,request('status',{'id':oid,'status':status},token)[0]==200 and request('track',{'token':track})[1]['status']==status)
- ck('avaliação espontânea',request('review',{'rating':4,'comment':'Teste QA'})[0]==201)
- ck('avaliação pós-pedido',request('review',{'rating':5,'token':track})[0]==201)
- ck('avaliação duplicada',request('review',{'rating':5,'token':track})[0]==409)
- ck('nota inválida',request('review',{'rating':6})[0]==400)
+ ck('avaliação espontânea',request('review',review(4,comment='Teste QA'))[0]==201)
+ ck('avaliação pós-pedido',request('review',review(token=track))[0]==201)
+ ck('avaliação duplicada',request('review',review(token=track))[0]==409)
+ ck('nota inválida',request('review',review(6))[0]==400)
+ ck('campos obrigatórios',request('review',{'rating':5})[0]==400)
+ ck('resposta inválida',request('review',dict(review(),quality=6))[0]==400)
+ ck('respostas detalhadas',all(r['quality']==5 and r['prices']==4 and r['hygiene'] is None and r['return_intent']=='sim' for r in request('admin',token=token)[1]['reviews']))
  ck('privacidade avaliações',request('admin')[0]==401 and len(request('admin',token=token)[1]['reviews'])==2 and all(r['is_test'] for r in request('admin',token=token)[1]['reviews']))
  p=dict(item,available=False)
  ck('desativação administrativa',request('product',p,token)[0]==200)
