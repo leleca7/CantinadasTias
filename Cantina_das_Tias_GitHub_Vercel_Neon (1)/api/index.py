@@ -1,5 +1,5 @@
 """Servidor de demonstração da Cantina das Tias. Python 3.10+, biblioteca padrão."""
-import os, json, secrets, hashlib, hmac, time, re, base64, mimetypes, datetime, threading
+import os, json, secrets, hashlib, hmac, time, re, base64, mimetypes, datetime, threading, csv, io
 import psycopg
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
@@ -56,6 +56,26 @@ def email_value(v):
 def password_value(v):
  if not isinstance(v,str) or not 12<=len(v)<=128 or len(v.encode())>512: raise ValueError('Use uma senha com 12 a 128 caracteres.')
  return v
+def review_range(q):
+ args=[]; clauses=[]
+ for k,op in (('from','>='),('to','<=')):
+  v=q.get(k,[''])[0]
+  if v:
+   if not re.fullmatch(r'\d{4}-\d{2}-\d{2}',v):raise ValueError('Período inválido.')
+   datetime.date.fromisoformat(v);clauses.append('substr(created,1,10)'+op+'?');args.append(v)
+ if len(args)==2 and args[0]>args[1]:raise ValueError('Período inválido.')
+ k=q.get('kind',['all'])[0]
+ if k not in ('all','test','real'):raise ValueError('Filtro inválido.')
+ if k!='all':clauses.append('is_test=?');args.append(k=='test')
+ return (' WHERE '+' AND '.join(clauses) if clauses else ''),tuple(args)
+def review_summary(c,where,args):
+ fields='count(*) AS total, avg(rating) AS general, avg(quality) AS quality, avg(prices) AS prices, avg(speed) AS speed, avg(hygiene) AS hygiene, sum(CASE WHEN return_intent=\'sim\' THEN 1 ELSE 0 END) AS return_yes, count(return_intent) AS return_valid'
+ # Convert database decimal aggregates into JSON-safe values.
+ data=rows(c,'SELECT is_test,'+fields+' FROM reviews'+where+' GROUP BY is_test ORDER BY is_test',args)
+ return [{k:float(v) if k in ('general','quality','prices','speed','hygiene') and v is not None else v for k,v in r.items()} for r in data]
+def csv_cell(v):
+ s='' if v is None else str(v)
+ return "'"+s if re.match(r'^\s*[=+@-]|^[\t\r\n]',s) else s
 def account_public(r): return {'id':r['id'],'name':r['name'],'role':r['role']}
 def new_session(c,uid):
  t=secrets.token_urlsafe(32); ts=int(time.time()); c.execute('DELETE FROM account_sessions WHERE expires<=?',(ts,)); c.execute('INSERT INTO account_sessions(digest,account_id,expires) VALUES(?,?,?)',(digest(t),uid,ts+SESSION_TTL)); return t
@@ -155,8 +175,20 @@ class API(BaseHTTPRequestHandler):
     if path=='/api/order':
      return self.reply({'error':'Consulte o pedido pelo portal atualizado.'},405)
     if not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
-    if path=='/api/admin': return self.reply({'products':rows(c,'SELECT * FROM products ORDER BY category,name'),'orders':[order_dict(r,True) for r in rows(c,'SELECT * FROM orders ORDER BY number DESC')],'settings':settings(c),'images':rows(c,'SELECT * FROM images'),'promotions':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM promotions')],'arts':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM arts')],'schedule':{r['day']:json.loads(r['data']) for r in rows(c,'SELECT * FROM schedule')},'reviews':rows(c,'SELECT id,source,rating,quality,prices,speed,hygiene,return_intent,comment,created,is_test FROM reviews ORDER BY created DESC LIMIT 500')})
+    if path in ('/api/reviews','/api/reviews-csv'):
+     where,args=review_range(q); cols='id,source,rating,quality,prices,speed,hygiene,return_intent,comment,created,is_test'
+     if path=='/api/reviews':
+      stats=review_summary(c,where,args); trend=rows(c,'SELECT substr(created,1,10) AS day,is_test,count(*) AS total,avg(rating) AS general FROM reviews'+where+' GROUP BY substr(created,1,10),is_test ORDER BY day',args)
+      for r in trend:r['general']=float(r['general'])
+      return self.reply({'stats':stats,'trend':trend,'rows':rows(c,'SELECT '+cols+' FROM reviews'+where+' ORDER BY created DESC LIMIT 500',args)})
+     count=c.execute('SELECT count(*) FROM reviews'+where,args).fetchone()[0]
+     if count>10000:return self.reply({'error':'Escolha um período menor para exportar.'},400)
+     f=io.StringIO();w=csv.writer(f,delimiter=';',quoting=csv.QUOTE_ALL);w.writerow(['data','origem','nota','qualidade','precos','atendimento','higiene','retorno','comentario','teste'])
+     for r in rows(c,'SELECT '+cols+' FROM reviews'+where+' ORDER BY created DESC',args):w.writerow([csv_cell(r[k]) for k in ('created','source','rating','quality','prices','speed','hygiene','return_intent','comment')]+['sim' if r['is_test'] else 'nao'])
+     b=('\ufeff'+f.getvalue()).encode('utf-8');self.send_response(200);self.send_header('Content-Type','text/csv; charset=utf-8');self.send_header('Content-Disposition','attachment; filename="avaliacoes-cantina.csv"');self.send_header('Cache-Control','no-store, private');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b);return
+    if path=='/api/admin': return self.reply({'products':rows(c,'SELECT * FROM products ORDER BY category,name'),'orders':[order_dict(r,True) for r in rows(c,'SELECT * FROM orders ORDER BY number DESC')],'settings':settings(c),'images':rows(c,'SELECT * FROM images'),'promotions':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM promotions')],'arts':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM arts')],'schedule':{r['day']:json.loads(r['data']) for r in rows(c,'SELECT * FROM schedule')},'reviews':[]})
     return self.reply({'error':'Não encontrado'},404)
+  except ValueError as e: return self.reply({'error':str(e) or 'Dados inválidos.'},400)
   except Exception as e: return self.reply({'error':'Falha ao consultar dados.'},500)
  def do_POST(self):
   u=urlsplit(self.path); path=u.path
@@ -164,6 +196,11 @@ class API(BaseHTTPRequestHandler):
   try:
    if not self.same_origin():return self.reply({'error':'Origem não autorizada.'},403)
    d=self.read()
+   if path in ('/api/account-register','/api/account-login','/api/account-recover','/api/account-reset','/api/review','/api/order'):
+    with db() as c:
+     c.execute('BEGIN IMMEDIATE')
+     limit,window=(30,600) if path=='/api/review' else (40,900)
+     if not rate(c,path,self.subject(),limit,window) or not rate(c,path+'-global','all',400,window):return self.reply({'error':'Muitas tentativas. Tente mais tarde.'},429)
    if path in ('/api/login','/api/logout'):return self.reply({'error':'Utilize a nova página de acesso individual.'},410)
    if path=='/api/account-logout':
     t=self.session_token()
@@ -173,7 +210,6 @@ class API(BaseHTTPRequestHandler):
    if path in ('/api/account-register','/api/account-login','/api/account-recover','/api/account-reset'):
     with db() as c:
      c.execute('BEGIN IMMEDIATE')
-     if not rate(c,path,self.subject(),40,900) or not rate(c,path+'-global','all',400,900):return self.reply({'error':'Muitas tentativas. Tente mais tarde.'},429)
      if path=='/api/account-reset':
       if not recovery_ready():return self.reply({'error':'Recuperação de acesso ainda não configurada.'},503)
       t=token_value(d.get('token')); new_password=password_value(d.get('password'))
@@ -186,6 +222,8 @@ class API(BaseHTTPRequestHandler):
      if path=='/api/account-register':
       name=required(d.get('name'),'seu nome',80);pw=password_value(d.get('password'))
       if a:return self.reply({'error':'Não foi possível criar a conta. Tente entrar ou recuperar o acesso.'},409)
+      old=self.session_token()
+      if old:c.execute('DELETE FROM account_sessions WHERE digest=?',(digest(old),))
       uid=secrets.token_hex(16);c.execute('INSERT INTO accounts(id,email,name,password_hash,role,active,created) VALUES(?,?,?,?,?,?,?)',(uid,email,name,PH.hash(pw),'student',True,now()));t=new_session(c,uid)
       return self.reply({'account':{'id':uid,'name':name,'role':'student'}},201,{'Set-Cookie':cookie_header(t)})
      if path=='/api/account-login':
@@ -218,7 +256,6 @@ class API(BaseHTTPRequestHandler):
      r=c.execute('SELECT * FROM orders WHERE id=? AND account_id=?',(d.get('id'),a['id'])).fetchone()
      return self.reply(order_dict(r) if r else {'error':'Pedido não encontrado'},200 if r else 404)
     if path=='/api/review':
-     if not rate(c,'review',self.subject(),30,600) or not rate(c,'review-global','all',300,600):return self.reply({'error':'Muitas avaliações. Tente mais tarde.'},429)
      rating=bounded(d.get('rating'),1,5); comment=d.get('comment','')
      scores=[]
      for key in ('quality','prices','speed','hygiene'):
