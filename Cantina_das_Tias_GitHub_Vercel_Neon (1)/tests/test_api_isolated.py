@@ -16,7 +16,7 @@ def adapt(text):
 db.executescript(adapt((ROOT/'NEON_SETUP.sql').read_text()))
 for p in sorted((ROOT/'migrations').glob('*.sql')):db.executescript(adapt(p.read_text()))
 staff_pw=secrets.token_urlsafe(24); student_pw=secrets.token_urlsafe(24)
-db.execute('INSERT INTO accounts VALUES(?,?,?,?,?,?,?)',('staff-qa','staff@example.invalid','Equipe QA',app.PH.hash(staff_pw),'staff',True,app.now()));db.commit()
+db.execute('INSERT INTO accounts(id,email,name,password_hash,role,active,created,can_manage_staff) VALUES(?,?,?,?,?,?,?,?)',('staff-qa','staff@example.invalid','Equipe QA',app.PH.hash(staff_pw),'staff',True,app.now(),True));db.commit()
 class Adapter:
  def execute(self,sql,args=()):
   if sql=='BEGIN IMMEDIATE':return db.execute('SELECT 1')
@@ -71,8 +71,20 @@ try:
  ck('equipe não finaliza pedido como estudante',request('order',{},staff)[0]==401)
  item=next(p for p in menu['products'] if p['id']=='demo-1')
  payload={'client':'Nome manipulado','slot':menu['settings']['slots'][0],'payment':menu['settings']['payment'][0],'items':[{'id':item['id'],'qty':2,'price':1}],'total':1,'idem':secrets.token_hex(24)}
+ ck('gestão de acessos restrita ao estudante',request('team-accounts',cookie=student)[0]==401)
+ ck('gestora lista contas sem hashes',request('team-accounts',cookie=staff)[0]==200 and 'password_hash' not in request('team-accounts',cookie=staff)[1]['accounts'][0])
+ newstaff_pw=secrets.token_urlsafe(24)
+ ck('cadastro individual de equipe pela gestora',request('team-create',{'email':'newstaff@example.invalid','name':'Equipe nova QA','password':newstaff_pw,'can_manage_staff':True},staff)[0]==201)
+ newstaff=session(request('account-login',{'email':'newstaff@example.invalid','password':newstaff_pw,'area':'staff'}))
+ ck('novo acesso não possui gestão',request('team-accounts',cookie=newstaff)[0]==403 and request('team-create',{'email':'forbidden@example.invalid','name':'Não autorizado','password':newstaff_pw},newstaff)[0]==403)
+ target=next(x for x in request('team-accounts',cookie=staff)[1]['accounts'] if x['email']=='newstaff@example.invalid')
+ ck('desativação revoga sessão da equipe',request('team-update',{'id':target['id'],'action':'disable'},staff)[0]==200 and request('admin',cookie=newstaff)[0]==401)
+ ck('reativação de acesso',request('team-update',{'id':target['id'],'action':'enable'},staff)[0]==200)
+ ck('troca de senha de acesso',request('team-update',{'id':target['id'],'action':'reset','password':student_pw},staff)[0]==200 and request('account-login',{'email':'newstaff@example.invalid','password':newstaff_pw,'area':'staff'})[0]==401 and request('account-login',{'email':'newstaff@example.invalid','password':student_pw,'area':'staff'})[0]==200)
+ ck('horário fora de atendimento bloqueado',request('order',dict(payload,slot='03:17'),student)[0]==400)
+ payload['slot']=menu['settings']['pickup_windows'][0]['start'][:3]+'17'
  ck('pedido sem autenticação',request('order',payload)[0]==401)
- status,v,_=request('order',payload,student);ck('pedido e valor calculado no servidor',status==201 and v['order']['total']==2*item['price'] and v['order']['client']=='Estudante QA');oid=v['order']['id']
+ status,v,_=request('order',payload,student);ck('pedido e valor calculado no servidor',status==201 and v['order']['total']==2*item['price'] and v['order']['client']=='Estudante QA' and v['order']['slot']==payload['slot']);oid=v['order']['id']
  ck('idempotência',request('order',payload,student)[1]['order']['id']==oid and db.execute('SELECT count(*) FROM orders').fetchone()[0]==1)
  ck('reserva de estoque',db.execute('SELECT stock FROM products WHERE id=?',(item['id'],)).fetchone()[0]==item['stock']-2)
  ck('estoque insuficiente',request('order',dict(payload,idem=secrets.token_hex(24),items=[{'id':item['id'],'qty':99}]),student)[0]==400)
@@ -92,6 +104,7 @@ try:
  ck('avaliação espontânea',request('review',review(4,comment=' =1+1'))[0]==201)
  ck('avaliação pós-pedido',request('review',review(order_id=oid),student)[0]==201)
  ck('avaliação duplicada',request('review',review(order_id=oid),student)[0]==409)
+ ck('avaliação concluída sinalizada no histórico',request('my-orders',cookie=student)[1]['orders'][0]['reviewed'] is True)
  ck('avaliação de terceiro bloqueada',request('review',review(order_id=oid),other)[0]==400)
  ck('nota inválida',request('review',review(6))[0]==400)
  ck('campos obrigatórios',request('review',{'rating':5})[0]==400)
