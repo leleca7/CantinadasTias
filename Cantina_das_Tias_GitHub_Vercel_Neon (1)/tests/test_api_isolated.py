@@ -100,7 +100,7 @@ try:
  ck('separação de testes e reais',request('reviews?kind=real',cookie=staff)[1]['rows']==[])
  ck('filtro período',request('reviews?from=1900-01-01&to=1900-01-02',cookie=staff)[1]['rows']==[])
  csv_result=request('reviews-csv?kind=test',cookie=staff);csv_rows=list(csv.reader(io.StringIO(csv_result[1]),delimiter=';'))
- ck('CSV seguro contra fórmulas',csv_result[0]==200 and any(row[8].startswith("' =") for row in csv_rows[1:]))
+ ck('CSV seguro contra fórmulas',csv_result[0]==200 and any(row[8].startswith("'=") for row in csv_rows[1:]))
  ck('upload inválido',request('upload',{'name':'QA','mime':'image/png','data':base64.b64encode(b'invalid'*10).decode()},staff)[0]==400)
  ck('recuperação sem configuração',request('account-recover',{'email':'student@example.invalid'})[0]==503)
  sent={};app.recovery_ready=lambda:True;app.send_recovery=lambda email,t:sent.update({email:t})
