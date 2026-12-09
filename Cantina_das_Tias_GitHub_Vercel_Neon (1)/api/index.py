@@ -88,7 +88,7 @@ class API(BaseHTTPRequestHandler):
     if not r:return self.reply({'error':'Imagem não encontrada'},404)
     b=bytes(r['content']); self.send_response(200); self.send_header('Content-Type',r['mime']); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b); return
    if not path.startswith('/api/'):
-    target=(PUBLIC/unquote(path.lstrip('/') or 'index.html')).resolve()
+    target=(PUBLIC/unquote('index.html' if path in ('/avaliacao','/equipe') else path.lstrip('/') or 'index.html')).resolve()
     if not target.is_relative_to(PUBLIC) or not target.is_file(): return self.reply({'error':'Não encontrado'},404)
     b=target.read_bytes(); self.send_response(200); self.send_header('Content-Type',mimetypes.guess_type(target)[0] or 'application/octet-stream'); self.send_header('Content-Length',str(len(b))); self.send_header('X-Content-Type-Options','nosniff'); self.end_headers(); self.wfile.write(b); return
    with db() as c:
@@ -97,7 +97,7 @@ class API(BaseHTTPRequestHandler):
     if path=='/api/order':
      return self.reply({'error':'Consulte o pedido pelo portal atualizado.'},405)
     if not self.auth(): return self.reply({'error':'Acesso administrativo necessário.'},401)
-    if path=='/api/admin': return self.reply({'products':rows(c,'SELECT * FROM products ORDER BY category,name'),'orders':[order_dict(r,True) for r in rows(c,'SELECT * FROM orders ORDER BY number DESC')],'settings':settings(c),'images':rows(c,'SELECT * FROM images'),'promotions':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM promotions')],'arts':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM arts')],'schedule':{r['day']:json.loads(r['data']) for r in rows(c,'SELECT * FROM schedule')},'reviews':rows(c,'SELECT id,source,rating,comment,created,is_test FROM reviews ORDER BY created DESC LIMIT 500')})
+    if path=='/api/admin': return self.reply({'products':rows(c,'SELECT * FROM products ORDER BY category,name'),'orders':[order_dict(r,True) for r in rows(c,'SELECT * FROM orders ORDER BY number DESC')],'settings':settings(c),'images':rows(c,'SELECT * FROM images'),'promotions':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM promotions')],'arts':[dict(json.loads(r['data']),id=r['id']) for r in rows(c,'SELECT * FROM arts')],'schedule':{r['day']:json.loads(r['data']) for r in rows(c,'SELECT * FROM schedule')},'reviews':rows(c,'SELECT id,source,rating,quality,prices,speed,hygiene,return_intent,comment,created,is_test FROM reviews ORDER BY created DESC LIMIT 500')})
     return self.reply({'error':'Não encontrado'},404)
   except Exception as e: return self.reply({'error':'Falha ao consultar dados.'},500)
  def do_POST(self):
@@ -127,6 +127,12 @@ class API(BaseHTTPRequestHandler):
      return self.reply(order_dict(r) if r else {'error':'Pedido não encontrado'},200 if r else 404)
     if path=='/api/review':
      rating=bounded(d.get('rating'),1,5); comment=d.get('comment','')
+     scores=[]
+     for key in ('quality','prices','speed','hygiene'):
+      if key not in d: raise ValueError('Responda todas as perguntas obrigatórias.')
+      v=d[key]; scores.append(None if v is None else bounded(v,1,5))
+     intent=d.get('return_intent')
+     if intent not in ('sim','talvez','nao'): raise ValueError('Informe se voltaria a comprar.')
      if not isinstance(comment,str) or len(comment)>500: raise ValueError('Comentário inválido.')
      t=d.get('token'); oid=None; source='espontanea'
      if t:
@@ -134,7 +140,7 @@ class API(BaseHTTPRequestHandler):
       if not r: return self.reply({'error':'Avaliação disponível após a retirada.'},400)
       oid=r['id']; source='pos-pedido'
       if c.execute('SELECT 1 FROM reviews WHERE order_id=?',(oid,)).fetchone(): return self.reply({'error':'Pedido já avaliado.'},409)
-     c.execute('INSERT INTO reviews(id,order_id,source,rating,comment,created,is_test) VALUES(?,?,?,?,?,?,?)',(secrets.token_hex(16),oid,source,rating,comment.strip(),now(),True)); c.commit(); return self.reply({'ok':True},201)
+     c.execute('INSERT INTO reviews(id,order_id,source,rating,quality,prices,speed,hygiene,return_intent,comment,created,is_test) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',(secrets.token_hex(16),oid,source,rating,*scores,intent,comment.strip(),now(),True)); c.commit(); return self.reply({'ok':True},201)
     if path=='/api/payment-confirm':
      r=c.execute('SELECT * FROM orders WHERE id=?',(d.get('id'),)).fetchone()
      if not r or r['status'] in ('cancelado','retirado'): raise ValueError('Pedido encerrado ou inexistente.')
